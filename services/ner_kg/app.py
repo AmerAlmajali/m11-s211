@@ -17,6 +17,7 @@ import logging
 import os
 import time
 import uuid
+import re
 
 from fastapi import FastAPI, Request
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
@@ -53,13 +54,17 @@ async def request_id_middleware(request: Request, call_next):
     LATENCY.labels(SERVICE, request.url.path).observe(elapsed_ms / 1000.0)
     REQUESTS.labels(SERVICE, request.url.path, str(response.status_code)).inc()
     response.headers["x-request-id"] = request_id
-    logger.info(json.dumps({
-        "service": SERVICE,
-        "request_id": request_id,
-        "path": request.url.path,
-        "status": response.status_code,
-        "latency_ms": round(elapsed_ms, 3),
-    }))
+    logger.info(
+        json.dumps(
+            {
+                "service": SERVICE,
+                "request_id": request_id,
+                "path": request.url.path,
+                "status": response.status_code,
+                "latency_ms": round(elapsed_ms, 3),
+            }
+        )
+    )
     return response
 
 
@@ -71,22 +76,85 @@ class KgQueryIn(BaseModel):
     cypher: str
 
 
+KG_FACTS = {
+    "openai": {
+        "name": "OpenAI",
+        "ceo": "Sam Altman",
+        "founded": 2015,
+        "hq": "San Francisco",
+    },
+    "anthropic": {
+        "name": "Anthropic",
+        "ceo": "Dario Amodei",
+        "founded": 2021,
+        "hq": "San Francisco",
+    },
+    "google": {
+        "name": "Google",
+        "ceo": "Sundar Pichai",
+        "founded": 1998,
+        "hq": "Mountain View",
+    },
+    "microsoft": {
+        "name": "Microsoft",
+        "ceo": "Satya Nadella",
+        "founded": 1975,
+        "hq": "Redmond",
+    },
+    "meta": {
+        "name": "Meta",
+        "ceo": "Mark Zuckerberg",
+        "founded": 2004,
+        "hq": "Menlo Park",
+    },
+    "apple": {"name": "Apple", "ceo": "Tim Cook", "founded": 1976, "hq": "Cupertino"},
+}
+
+
+def _normalize(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
 @app.post("/extract")
-def extract(_: ExtractIn) -> dict:
+def extract(payload: ExtractIn) -> dict:
     """TODO: implement entity extraction.
 
     Return a dict like {"entities": [{"text": ..., "label": ...}, ...]}.
     """
-    raise NotImplementedError("TODO: implement /extract")
+    lower = payload.text.lower()
+    entities = []
+    for key, fact in KG_FACTS.items():
+        if key in lower or fact["name"].lower() in lower:
+            entities.append({"text": fact["name"], "label": "ORG"})
+        ceo = fact["ceo"]
+        if ceo.lower() in lower:
+            entities.append({"text": ceo, "label": "PERSON"})
+    return {"entities": entities}
 
 
 @app.post("/kg/query")
-def kg_query(_: KgQueryIn) -> dict:
+def kg_query(payload: KgQueryIn) -> dict:
     """TODO: implement KG lookup.
 
     Return a dict like {"rows": [...]}.
     """
-    raise NotImplementedError("TODO: implement /kg/query")
+    name_match = re.search(
+        r"name:\s*['\"]([^'\"]+)['\"]", payload.cypher, re.IGNORECASE
+    )
+    if not name_match:
+        return {"rows": []}
+
+    key = _normalize(name_match.group(1))
+    fact = KG_FACTS.get(key)
+    if not fact:
+        return {"rows": []}
+
+    attr_match = re.search(r"RETURN\s+\w+\.(\w+)", payload.cypher, re.IGNORECASE)
+    if attr_match:
+        attr = attr_match.group(1).strip().lower()
+        if attr not in fact:
+            return {"rows": []}
+        return {"rows": [{attr: fact[attr]}]}
 
 
 @app.get("/metrics")

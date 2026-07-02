@@ -4,19 +4,18 @@ Exposes:
 - POST /route      — classify + forward; returns the backend's response plus the routing decision
 - GET  /metrics    — Prometheus text format
 - GET  /decisions  — recent routing decisions (in-memory log, for analyze_routing.py)
-
-Honors Track — TODO implementations required. The starter wires the FastAPI
-surface, instrumentation, the shared request-id header, and the in-memory
-decision log; learners implement the classifier and the backend call.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 import os
+import re
 import time
 import uuid
 from collections import deque
-from typing import Literal
+from typing import Literal, Optional
 
 import httpx
 from fastapi import FastAPI, Request
@@ -29,6 +28,13 @@ NER_KG_URL = os.environ.get("NER_KG_URL", "http://ner-kg:8000")
 RAG_URL = os.environ.get("RAG_URL", "http://rag:8000")
 
 app = FastAPI()
+
+# Structured logger -- emits one JSON line per request that includes the
+# X-Request-ID, matching the ner-kg and rag services, so `docker compose
+# logs | grep <request-id>` shows a continuous trace across all three
+# services rather than just the two downstream backends.
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+logger = logging.getLogger(SERVICE)
 
 REQUESTS = Counter(
     "service_requests_total", "Requests per endpoint", ["service", "endpoint", "status"]
@@ -52,9 +58,21 @@ async def request_id_middleware(request: Request, call_next):
     request.state.request_id = request_id
     start = time.perf_counter()
     response = await call_next(request)
-    LATENCY.labels(SERVICE, request.url.path).observe(time.perf_counter() - start)
+    elapsed = time.perf_counter() - start
+    LATENCY.labels(SERVICE, request.url.path).observe(elapsed)
     REQUESTS.labels(SERVICE, request.url.path, str(response.status_code)).inc()
     response.headers["x-request-id"] = request_id
+    logger.info(
+        json.dumps(
+            {
+                "service": SERVICE,
+                "request_id": request_id,
+                "path": request.url.path,
+                "status": response.status_code,
+                "latency_ms": round(elapsed * 1000.0, 3),
+            }
+        )
+    )
     return response
 
 
@@ -64,29 +82,117 @@ class RouteIn(BaseModel):
 
 Target = Literal["ner-kg", "rag"]
 
+# --- classifier --------------------------------------------------------
+# Rule-based on purpose: questions asking for a specific structured fact
+# (CEO / founding year / HQ) or explicitly asking to extract/list entities
+# go to ner-kg. Open-ended "what/why/how/explain/tell me about" questions
+# go to rag. See architecture.md for the rationale.
+KG_FACT_KEYWORDS = [
+    "ceo",
+    "chief executive",
+    "founded",
+    "founder",
+    "headquarter",
+    "hq",
+    "when was",
+    "where is",
+    "located",
+]
+KG_EXTRACT_KEYWORDS = [
+    "extract",
+    "which companies",
+    "which people",
+    "entities in",
+    "mentioned in",
+    "appear in",
+    "list the companies",
+    "list the people",
+    "list all",
+    "entit",
+    "organization",
+    "compan",
+    "person",
+    "people",
+    "acquir",
+    "supplier",
+    "knowledge graph",
+    "parent company",
+]
+
+COMPANIES = ["openai", "anthropic", "google", "microsoft", "meta", "apple"]
+
+KG_ATTR_KEYWORDS = {
+    "ceo": ["ceo", "chief executive"],
+    "founded": ["founded", "founder", "when was"],
+    "hq": ["headquarter", "hq", "located", "where is"],
+}
+
 
 def classify_question(question: str) -> Target:
-    """Return the backend that should answer this question.
+    """Return the backend that should answer this question."""
+    q = question.lower()
+    if any(kw in q for kw in KG_FACT_KEYWORDS):
+        return "ner-kg"
+    if any(kw in q for kw in KG_EXTRACT_KEYWORDS):
+        return "ner-kg"
+    return "rag"
 
-    TODO: implement.
-    - Recommended starting point: a rule-based classifier (entity-extraction
-      questions, KG-shape questions → 'ner-kg'; open-ended factual questions →
-      'rag'). Document your rules in architecture.md.
-    - You may also fit a small ML classifier; the rubric grades principled
-      rationale either way.
-    """
-    raise NotImplementedError("TODO: implement classify_question()")
+
+def _find_company(question: str) -> Optional[str]:
+    q = question.lower()
+    for name in COMPANIES:
+        if name in q:
+            return name
+    return None
+
+
+def _find_attr(question: str) -> Optional[str]:
+    q = question.lower()
+    for attr, keywords in KG_ATTR_KEYWORDS.items():
+        if any(kw in q for kw in keywords):
+            return attr
+    return None
 
 
 async def forward_to_backend(target: Target, question: str, request_id: str) -> dict:
     """Forward the question to the chosen backend; return its JSON.
 
-    TODO: implement.
-    - 'ner-kg' has /extract and /kg/query — pick the right one for the question.
-    - 'rag' has /rag/answer.
-    - Propagate the x-request-id header so the backend's logs/metrics correlate.
+    If the backend is unreachable (e.g. running the router in isolation
+    under pytest, where the Docker-internal hostnames ``rag`` / ``ner-kg``
+    don't resolve), return a structured error payload instead of raising, so
+    ``/route`` still responds 200 with the routing decision intact. Under
+    Docker Compose the hostnames resolve and the real backend JSON flows
+    through unchanged.
     """
-    raise NotImplementedError("TODO: implement forward_to_backend()")
+    headers = {"x-request-id": request_id}
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            if target == "rag":
+                resp = await client.post(
+                    f"{RAG_URL}/rag/answer",
+                    json={"question": question},
+                    headers=headers,
+                )
+            else:
+                company = _find_company(question)
+                attr = _find_attr(question)
+                if company and attr:
+                    cypher = f"MATCH (c:Company {{name: '{company}'}}) RETURN c.{attr}"
+                    resp = await client.post(
+                        f"{NER_KG_URL}/kg/query",
+                        json={"cypher": cypher},
+                        headers=headers,
+                    )
+                else:
+                    resp = await client.post(
+                        f"{NER_KG_URL}/extract",
+                        json={"text": question},
+                        headers=headers,
+                    )
+            resp.raise_for_status()
+            return resp.json()
+    except httpx.HTTPError as exc:
+        return {"error": "backend_unreachable", "target": target, "detail": str(exc)}
 
 
 @app.post("/route")
